@@ -1,0 +1,672 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: okajimamas <okajimamas@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0000
+Subject: [PATCH] [AI generated] AIX: core map, usage of physical cores, build
+ without Lua and MCP
+
+Applies on top of patches 1 and 2 of https://github.com/mawelo/aix-btop.
+
+* New option cpu_core_view (Auto, List, Map). The map shows one colored cell per
+  logical cpu, grouped by physical core. Auto uses it with more than 64 logical
+  cpus or when the list does not fit.
+* The usage of a physical core comes from the PURR counters. The total cpu usage
+  is the share of the capacity of all physical cores.
+* A logical cpu without PURR progress is shown as idle.
+* The parts of patches 1 and 2 that need patch 5 (Lua, MCP, btop_core) are removed.
+* C++23 instead of C++26.
+
+Written by Claude Code (AI), directed by okajimamas.
+---
+ CMakeLists.txt           |  19 +-----
+ Makefile                 |   5 +-
+ src/aix/btop_collect.cpp |  61 ++++++++++++++++-
+ src/btop.cpp             |  12 +---
+ src/btop_config.cpp      |  10 +++
+ src/btop_config.hpp      |   3 +
+ src/btop_draw.cpp        | 139 ++++++++++++++++++++++++++++++++++++++-
+ src/btop_menu.cpp        |  29 ++++++--
+ src/btop_shared.cpp      |   6 ++
+ src/btop_shared.hpp      |   7 ++
+ 10 files changed, 252 insertions(+), 39 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d7ad2d6..5503316 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2,6 +2,8 @@
+ #
+ # CMake configuration for btop
+ #
++# Modified by okajimamas, 2026 (AI generated with Claude): C++23, no Lua and MCP parts.
++#
+ 
+ cmake_minimum_required(VERSION 3.25)
+ 
+@@ -22,7 +24,7 @@ include(CMakeDependentOption)
+ # Make our Find<Package>.cmake files available
+ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake/")
+ 
+-set(CMAKE_CXX_STANDARD 26)
++set(CMAKE_CXX_STANDARD 23)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+ set(CMAKE_CXX_EXTENSIONS OFF)
+ set(CMAKE_COLOR_DIAGNOSTICS ON)
+@@ -56,24 +58,10 @@ add_library(libbtop OBJECT
+   src/btop_shared.cpp
+   src/btop_theme.cpp
+   src/btop_tools.cpp
+-  src/btop_core.cpp
+-  src/btop_lua.cpp
+-  src/btop_mcp.cpp
+ )
+ 
+ target_link_libraries(btop libbtop)
+ 
+-# Lua 5.4.8 (libs/lua-5.4.8, unchanged upstream sources) for the scripting API (src/btop_lua.cpp).
+-# Compiled as C++: lua_error then throws and unwinds C++ frames instead of longjmp over their destructors.
+-file(GLOB BTOP_LUA_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/libs/lua-5.4.8/src/*.c)
+-set_source_files_properties(${BTOP_LUA_SOURCES} PROPERTIES LANGUAGE CXX)
+-add_library(btop_lua STATIC ${BTOP_LUA_SOURCES})
+-target_include_directories(btop_lua SYSTEM PUBLIC libs/lua-5.4.8/src)
+-target_compile_definitions(btop_lua PRIVATE LUA_USE_POSIX)
+-target_link_libraries(libbtop btop_lua)
+-# Reusable headers (symlinks into the shared library collection; the CI driver ships them dereferenced)
+-target_include_directories(libbtop PUBLIC libs/reuse)
+-
+ if(BTOP_LTO)
+   check_ipo_supported()
+   set_target_properties(btop PROPERTIES INTERPROCEDURAL_OPTIMIZATION ON)
+@@ -300,7 +288,6 @@ install(FILES "btop.desktop" DESTINATION "share/applications")
+ install(FILES "Img/icon.png" DESTINATION "share/icons/hicolor/48x48/apps" RENAME "btop.png")
+ install(FILES "Img/icon.svg" DESTINATION "share/icons/hicolor/scalable/apps" RENAME "btop.svg")
+ install(DIRECTORY "themes" DESTINATION "share/btop")
+-install(DIRECTORY "mcp" DESTINATION "share/btop")
+ 
+ include(CTest)
+ if(BUILD_TESTING)
+diff --git a/Makefile b/Makefile
+index 294bae3..f0cb63f 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,4 +1,5 @@
+ #* Btop++ makefile
++#* Modified by okajimamas, 2026 (AI generated with Claude): C++23.
+ 
+ MAKEFILE_VERSION = 1.6
+ 
+@@ -197,7 +198,7 @@ else ifeq ($(PLATFORM_LC),netbsd)
+ else ifeq ($(PLATFORM_LC),aix)
+ 	PLATFORM_DIR := aix
+ 	THREADS	:= $(shell lsdev -Cc processor 2>/dev/null | grep -c Available || echo 1)
+-	#? 64-bit objects; _ALL_SOURCE unhides BSD/XPG extensions under -std=c++26; libperfstat for all counters
++	#? 64-bit objects; _ALL_SOURCE unhides BSD/XPG extensions under -std=c++23; libperfstat for all counters
+ 	override ADDFLAGS += -m64 -D_ALL_SOURCE -D_THREAD_SAFE -lperfstat
+ 	export MAKE = gmake
+ 	SU_GROUP := system
+@@ -241,7 +242,7 @@ OBJEXT		:= o
+ override GOODFLAGS := $(foreach flag,$(TESTFLAGS),$(strip $(shell echo "int main() {}" | $(CXX) -o /dev/null $(flag) -x c++ - >/dev/null 2>&1 && echo $(flag) || true)))
+ 
+ #? Flags, Libraries and Includes
+-override REQFLAGS   := -std=c++26
++override REQFLAGS   := -std=c++23
+ WARNFLAGS			:= -Wall -Wextra -pedantic
+ OPTFLAGS			:= -O2 $(LTO)
+ LDCXXFLAGS			:= -pthread -DFMT_HEADER_ONLY -D_GLIBCXX_ASSERTIONS -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG -D_FILE_OFFSET_BITS=64 $(GOODFLAGS) $(ADDFLAGS)
+diff --git a/src/aix/btop_collect.cpp b/src/aix/btop_collect.cpp
+index 300e338..e2e9314 100644
+--- a/src/aix/btop_collect.cpp
++++ b/src/aix/btop_collect.cpp
+@@ -12,6 +12,8 @@
+    See the License for the specific language governing permissions and
+    limitations under the License.
+ 
++   Modified by okajimamas, 2026 (AI generated with Claude): usage of physical cores from the PURR counters, SMT level.
++
+ Project : btop-aix, 2026-10-12
+ What    : Platform layer of btop for IBM AIX 6.1 TL7 and later: Shared::init and the collectors of the namespaces
+           Cpu, Mem, Net and Proc. The data sources are listed in the comment below the license.
+@@ -247,6 +249,17 @@ namespace Cpu {
+ 	vector<string> core_sensors;
+ 	std::unordered_map<int, int> core_mapping;
+ 
++	//? Physical cpu time (PURR) per logical cpu and the time base at the last update
++	vector<u_longlong_t> old_purr_busy;
++	u_longlong_t old_timebase = 0;
++
++	//* Logical cpus per physical core (SMT level), 0 if it can't be determined
++	long get_threads_per_core();
++
++	//* Usage of each physical core. The tick counters treat every thread as a full cpu: one busy thread on a
++	//* core with SMT8 counts as 12.5 %. The PURR counters say how much of the core it really used.
++	void collect_phys_cores(cpu_info& cpu, const vector<perfstat_cpu_t>& cpus);
++
+ 	//? Last global tick counters for Proc::collect()
+ 	uint64_t total_ticks = 0;
+ }  // namespace Cpu
+@@ -265,6 +278,7 @@ namespace Shared {
+ 	//? Resize per-core containers after a DLPAR operation changed the number of logical CPUs
+ 	void set_core_count(long count) {
+ 		coreCount = max(1l, count);
++		threadsPerCore = Cpu::get_threads_per_core();
+ 		Cpu::current_cpu.core_percent.resize(coreCount);
+ 		Cpu::current_cpu.temp.resize(coreCount + 1);
+ 		Cpu::core_old_totals.resize(coreCount, 0);
+@@ -286,7 +300,8 @@ namespace Shared {
+ 			Logger::warning("Could not determine number of cores, defaulting to 1.");
+ 		}
+ 		coreCount = ncpus;
+-		physicalCoreCount = ncpus;
++		threadsPerCore = Cpu::get_threads_per_core();
++		physicalCoreCount = threadsPerCore > 0 ? ncpus / threadsPerCore : ncpus;
+ 
+ 		page_size = sysconf(_SC_PAGESIZE);
+ 		if (page_size <= 0) {
+@@ -370,6 +385,37 @@ namespace Cpu {
+ 		return trim_name(name);
+ 	}
+ 
++	long get_threads_per_core() {
++		perfstat_partition_total_t pt{};
++		if (perfstat_partition_total(nullptr, &pt, sizeof pt, 1) != 1) {
++			Logger::warning("perfstat_partition_total() failed: {}", strerror(errno));
++			return 0;
++		}
++		if (pt.online_cpus <= 0 or pt.online_lcpus <= 0 or pt.online_lcpus % pt.online_cpus != 0) return 0;
++		return pt.online_lcpus / pt.online_cpus;
++	}
++
++	void collect_phys_cores(cpu_info& cpu, const vector<perfstat_cpu_t>& cpus) {
++		perfstat_partition_total_t pt{};
++		const long threads = Shared::threadsPerCore;
++		if (threads <= 0 or cpus.empty() or perfstat_partition_total(nullptr, &pt, sizeof pt, 1) != 1) {
++			cpu.phys_core_percent.clear();
++			return;
++		}
++		const bool first = old_purr_busy.size() != cpus.size() or pt.timebase_last <= old_timebase;
++		const double elapsed = first ? 0.0 : (double)(pt.timebase_last - old_timebase);
++		old_purr_busy.resize(cpus.size(), 0);
++		cpu.phys_core_percent.assign((cpus.size() + threads - 1) / threads, 0.0);
++		for (size_t i = 0; i < cpus.size(); i++) {
++			const u_longlong_t busy = cpus[i].puser + cpus[i].psys;
++			if (not first and busy > old_purr_busy[i])
++				cpu.phys_core_percent[i / threads] += (double)(busy - old_purr_busy[i]) * 100 / elapsed;
++			old_purr_busy[i] = busy;
++		}
++		for (auto& percent : cpu.phys_core_percent) percent = min(percent, 100.0);
++		old_timebase = pt.timebase_last;
++	}
++
+ 	bool get_sensors() {
+ 		got_sensors = false;
+ 		return got_sensors;
+@@ -448,7 +494,10 @@ namespace Cpu {
+ 			const long long idles = (long long)(c.idle + c.wait);
+ 
+ 			const long long calc_totals = max(0ll, totals - core_old_totals.at(i));
+-			const long long calc_idles = max(0ll, idles - core_old_idles.at(i));
++			long long calc_idles = max(0ll, idles - core_old_idles.at(i));
++			//? The ticks of a folded cpu are caught up in batches which contain ~10 sys ticks it never ran (2-5 %).
++			//? PURR shows that it did no work: less than 1 ms (512 MHz time base) since the last update
++			if (cmp_less(i, old_purr_busy.size()) and c.puser + c.psys - old_purr_busy[i] < 512'000) calc_idles = calc_totals;
+ 			core_old_totals.at(i) = totals;
+ 			core_old_idles.at(i) = idles;
+ 
+@@ -458,6 +507,8 @@ namespace Cpu {
+ 			if (cpu.core_percent.at(i).size() > 40) cpu.core_percent.at(i).pop_front();
+ 		}
+ 
++		if (got > 0) collect_phys_cores(cpu, cpus);
++
+ 		//? Totals over all logical CPUs
+ 		const array<long long, 4> times = {(long long)ct.user, (long long)ct.sys, (long long)ct.idle, (long long)ct.wait};
+ 		const long long global_totals = std::accumulate(times.begin(), times.end(), 0ll);
+@@ -483,7 +534,11 @@ namespace Cpu {
+ 		cpu_old.at("idles") = global_idles;
+ 
+ 		//? Total usage of cpu
+-		cpu.cpu_percent.at("total").push_back(clamp((long long)round((double)(calc_totals - calc_idles) * 100 / calc_totals), 0ll, 100ll));
++		//? Same measure as the cores in the core map if available: share of the capacity of all physical cores
++		const double total_percent = cpu.phys_core_percent.empty()
++			? (double)(calc_totals - calc_idles) * 100 / calc_totals
++			: std::accumulate(cpu.phys_core_percent.begin(), cpu.phys_core_percent.end(), 0.0) / cpu.phys_core_percent.size();
++		cpu.cpu_percent.at("total").push_back(clamp((long long)round(total_percent), 0ll, 100ll));
+ 
+ 		//? Reduce size if there are more values than needed for graph
+ 		while (cmp_greater(cpu.cpu_percent.at("total").size(), width * 2)) cpu.cpu_percent.at("total").pop_front();
+diff --git a/src/btop.cpp b/src/btop.cpp
+index f50e3df..17366ad 100644
+--- a/src/btop.cpp
++++ b/src/btop.cpp
+@@ -12,6 +12,8 @@
+    See the License for the specific language governing permissions and
+    limitations under the License.
+ 
++   Modified by okajimamas, 2026 (AI generated with Claude): removed the start of the MCP server.
++
+ indent = tab
+ tab-size = 4
+ */
+@@ -69,7 +71,6 @@ tab-size = 4
+ #include "btop_draw.hpp"
+ #include "btop_input.hpp"
+ #include "btop_log.hpp"
+-#include "btop_mcp.hpp"
+ #include "btop_menu.hpp"
+ #include "btop_shared.hpp"
+ #include "btop_theme.hpp"
+@@ -953,15 +954,6 @@ static auto configure_tty_mode(std::optional<bool> force_tty) {
+ 	//? Config init
+ 	init_config(cli.low_color, cli.filter);
+ 
+-	//? Headless MCP server: no terminal, no locale check (JSON is UTF-8 by definition), see src/btop_mcp.cpp
+-	if (cli.mcp_stdio) {
+-		return Mcp::run_stdio({
+-			.tools_file = cli.mcp_tools.value_or(Mcp::default_tools_file()),
+-			.allow_signals = cli.mcp_allow_signals,
+-			.interval_ms = cli.updates.value_or(static_cast<std::uint32_t>(Config::getI("update_ms"))),
+-		});
+-	}
+-
+ 	//? Try to find and set a UTF-8 locale
+ 	if (std::setlocale(LC_ALL, "") != nullptr and not std::string_view { std::setlocale(LC_ALL, "") }.contains(";")
+ 	and str_to_upper(s_replace((string)std::setlocale(LC_ALL, ""), "-", "")).ends_with("UTF8")) {
+diff --git a/src/btop_config.cpp b/src/btop_config.cpp
+index 3f0b0b0..4df6941 100644
+--- a/src/btop_config.cpp
++++ b/src/btop_config.cpp
+@@ -12,6 +12,8 @@
+    See the License for the specific language governing permissions and
+    limitations under the License.
+ 
++   Modified by okajimamas, 2026 (AI generated with Claude): option cpu_core_view.
++
+ indent = tab
+ tab-size = 4
+ */
+@@ -55,6 +57,7 @@ const vector<string> Config::valid_boxes = {
+ 	,"gpu0", "gpu1", "gpu2", "gpu3", "gpu4", "gpu5"
+ #endif
+ };
++const vector<string> Config::cpu_core_views = { "Auto", "List", "Map" };
+ const vector<string> Config::temp_scales = { "celsius", "fahrenheit", "kelvin", "rankine" };
+ #ifdef __linux__
+ const vector<string> Config::freq_modes = { "first", "range", "lowest", "highest", "average" };
+@@ -162,6 +165,9 @@ namespace Config {
+ 	#ifdef GPU_SUPPORT
+ 		{"show_gpu_info",		"#* If gpu info should be shown in the cpu box. Available values = \"Auto\", \"On\" and \"Off\"."},
+ 	#endif
++		{"cpu_core_view", 		"#* How to show the cores in the cpu box. \"List\" = number and percentage per logical cpu, \"Map\" = one colored cell per logical cpu,\n"
++								"#* \"Auto\" = map with more than 64 logical cpus or when the list doesn't fit."},
++
+ 		{"cpu_invert_lower", 	"#* Toggles if the lower CPU graph should be inverted."},
+ 
+ 		{"cpu_single_graph", 	"#* Set to True to completely disable the lower CPU graph."},
+@@ -287,6 +293,7 @@ namespace Config {
+ 		{"cpu_sensor", "Auto"},
+ 		{"selected_battery", "Auto"},
+ 		{"cpu_core_map", ""},
++		{"cpu_core_view", "Auto"},
+ 		{"temp_scale", "celsius"},
+ 	#ifdef __linux__
+ 		{"freq_mode", "first"},
+@@ -623,6 +630,9 @@ namespace Config {
+ 			validError = "Invalid value for show_gpu_info: " + value;
+ 	#endif
+ 
++		else if (name == "cpu_core_view" and not v_contains(cpu_core_views, value))
++			validError = "Invalid value for cpu_core_view: " + value;
++
+ 		else if (name == "presets" and not presetsValid(value))
+ 			return false;
+ 
+diff --git a/src/btop_config.hpp b/src/btop_config.hpp
+index 24e9ff2..c65b608 100644
+--- a/src/btop_config.hpp
++++ b/src/btop_config.hpp
+@@ -12,6 +12,8 @@
+    See the License for the specific language governing permissions and
+    limitations under the License.
+ 
++   Modified by okajimamas, 2026 (AI generated with Claude): option cpu_core_view.
++
+ indent = tab
+ tab-size = 4
+ */
+@@ -46,6 +48,7 @@ namespace Config {
+ 	extern const vector<string> valid_boxes;
+ 
+ 	extern const vector<string> temp_scales;
++	extern const vector<string> cpu_core_views;
+ #ifdef __linux__
+ 	extern const vector<string> freq_modes;
+ #endif
+diff --git a/src/btop_draw.cpp b/src/btop_draw.cpp
+index 1c3b1bc..84eec72 100644
+--- a/src/btop_draw.cpp
++++ b/src/btop_draw.cpp
+@@ -12,6 +12,8 @@
+    See the License for the specific language governing permissions and
+    limitations under the License.
+ 
++   Modified by okajimamas, 2026 (AI generated with Claude): core map in the cpu box.
++
+ indent = tab
+ tab-size = 4
+ */
+@@ -19,6 +21,7 @@ tab-size = 4
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
++#include <numeric>
+ #include <iterator>
+ #include <ranges>
+ #include <stdexcept>
+@@ -547,6 +550,112 @@ namespace Cpu {
+ 	int min_width = 60, min_height = 8;
+ 	int x = 1, y = 1, width = 20, height;
+ 	int b_columns, b_column_size;
++
++	//* Layout of the core map: every logical cpu is one cell, the cells of a physical core form a group
++	struct CoreMap {
++		int cell_w = 1;			//? Columns per cell
++		bool percent = false;	//? Show usage of the group after the cells
++		bool label = false;		//? Show number of the group before the cells
++		bool half = false;		//? Two groups per row using half blocks
++		bool summary = false;	//? One cell per physical core instead of one per logical cpu
++		int cells = 0;			//? Number of cells in total
++		int per_group = 1, groups = 0, group_w = 0, label_w = 0;
++		int columns = 0, rows = 0;
++	};
++	bool show_core_map = false;
++	CoreMap core_map;
++
++	//* Pick the most detailed core map that fits in <max_width> x <max_rows>; the last one is cut off if nothing fits
++	static CoreMap fit_core_map(const int max_width, const int max_rows, const bool allow_half) {
++		const int threads = Shared::threadsPerCore > 0 ? Shared::threadsPerCore : 8;
++		const int cores = ceil((double)Shared::coreCount / threads);
++		const array<CoreMap, 8> layouts {{
++			{.cell_w = 3, .percent = true, .label = true},
++			{.cell_w = 2, .percent = true, .label = true},
++			{.cell_w = 1, .percent = true, .label = true},
++			{.cell_w = 1, .label = true},
++			{.cell_w = 1},
++			{.cell_w = 1, .half = true},
++			{.cell_w = 2, .summary = true},
++			{.cell_w = 1, .summary = true},
++		}};
++		CoreMap map;
++		for (const auto& layout : layouts) {
++			if (layout.half and not allow_half) continue;
++			map = layout;
++			map.cells = map.summary ? cores : (int)Shared::coreCount;
++			map.per_group = map.summary ? 8 : threads;
++			map.groups = ceil((double)map.cells / map.per_group);
++			map.label_w = map.label ? to_string(map.groups - 1).size() + 1 : 0;
++			map.group_w = map.label_w + map.per_group * map.cell_w + (map.percent ? 5 : 0) + 1;
++			const int rows = max(1, max_rows);
++			map.columns = ceil((double)map.groups / (map.half ? rows * 2 : rows));
++			map.rows = ceil((double)map.groups / map.columns / (map.half ? 2 : 1));
++			if (map.columns * map.group_w + 3 <= max_width) return map;
++		}
++		map.columns = max(1, (max_width - 3) / map.group_w);
++		return map;
++	}
++
++	//* Usage of a physical core: measured by the platform if possible, otherwise the average of its logical cpus
++	static long long core_usage(const cpu_info& cpu, const int core, const int threads) {
++		if (cmp_less(core, cpu.phys_core_percent.size()))
++			return clamp((long long)round(cpu.phys_core_percent.at(core)), 0ll, 100ll);
++		long long sum = 0;
++		int count = 0;
++		for (int n = core * threads; n < (core + 1) * threads and cmp_less(n, cpu.core_percent.size()); n++) {
++			if (cpu.core_percent.at(n).empty()) continue;
++			sum += cpu.core_percent.at(n).back();
++			count++;
++		}
++		return count > 0 ? clamp((long long)round((double)sum / count), 0ll, 100ll) : 0ll;
++	}
++
++	static string draw_core_map(const cpu_info& cpu, const int start_x, const int start_y) {
++		const auto& map = core_map;
++		const int threads = Shared::threadsPerCore > 0 ? Shared::threadsPerCore : 8;
++		string out;
++
++		//? Color of a cell, idle cells are dimmed; empty for a position without a cell
++		auto cell_color = [&](const int cell) -> string {
++			if (cell >= map.cells) return "";
++			long long value = 0;
++			if (map.summary) value = core_usage(cpu, cell, threads);
++			else if (cmp_less(cell, cpu.core_percent.size()) and not cpu.core_percent.at(cell).empty())
++				value = clamp(cpu.core_percent.at(cell).back(), 0ll, 100ll);
++			return value >= 3 ? Theme::g("cpu").at(value) : Theme::c("meter_bg");
++		};
++		//? The same color as background
++		auto as_bg = [](const string& color) { return s_replace(color, "\x1b[38;", "\x1b[48;"); };
++
++		const int groups_per_row = map.columns * (map.half ? 2 : 1);
++		for (int row = 0; row < map.rows; row++) {
++			for (int column = 0; column < map.columns; column++) {
++				//? Groups run downwards, column by column
++				const int group = map.half ? (column * map.rows + row) * 2 : column * map.rows + row;
++				if (group >= map.groups or group >= groups_per_row * map.rows) continue;
++				out += Mv::to(start_y + row, start_x + column * map.group_w);
++				if (map.label) out += Theme::c("main_fg") + ljust(to_string(group), map.label_w);
++				for (int i = 0; i < map.per_group; i++) {
++					const auto color = cell_color(group * map.per_group + i);
++					if (map.half) {
++						const auto lower = cell_color((group + 1) * map.per_group + i);
++						if (color.empty()) out += ' ';
++						else if (lower.empty()) out += color + "▀";
++						else out += color + as_bg(lower) + "▀" + Theme::c("main_bg");
++					}
++					else if (color.empty()) out += string(map.cell_w, ' ');
++					else out += color + Symbols::meter * max(1, map.cell_w - 1) + (map.cell_w > 1 ? " " : "");
++				}
++				if (map.percent) {
++					const auto usage = core_usage(cpu, group, threads);
++					out += (usage > 0 ? Theme::g("cpu").at(usage) : Theme::c("inactive_fg")) + rjust(to_string(usage), 4) + Theme::c("main_fg") + '%';
++				}
++			}
++		}
++		return out;
++	}
++
+ 	int b_x, b_y, b_width, b_height;
+ 	float max_observed_pwr = 1.0f;
+ 
+@@ -744,7 +853,7 @@ namespace Cpu {
+ 					+ Theme::c("main_fg") + graph_up_field + Mv::r(1) + "▲▼" + Mv::r(1) + graph_lo_field;
+ 			}
+ 
+-			if (b_column_size > 0 or extra_width > 0) {
++			if (not show_core_map and (b_column_size > 0 or extra_width > 0)) {
+ 				core_graphs.clear();
+ 				for (const auto& core_data : cpu.core_percent) {
+ 					core_graphs.emplace_back(5 * b_column_size + extra_width, 1, "cpu", core_data, graph_symbol);
+@@ -911,7 +1020,8 @@ namespace Cpu {
+ 		//? Core text and graphs
+ 		int cx = 0, cy = 1, cc = 0, core_width = (b_column_size == 0 ? 2 : 3);
+ 		if (Shared::coreCount >= 100) core_width++;
+-		for (const auto& n : iota(0, Shared::coreCount)) {
++		if (show_core_map) out += draw_core_map(cpu, b_x + 2, b_y + 2);
++		else for (const auto& n : iota(0, Shared::coreCount)) {
+ 			auto enabled = is_cpu_enabled(n);
+ 			out += Mv::to(b_y + cy + 1, b_x + cx + 1) + Theme::c(enabled ? "main_fg" : "inactive_fg") + (Shared::coreCount < 100 ? Fx::b + 'C' + Fx::ub : "")
+ 				+ ljust(to_string(n), core_width);
+@@ -968,6 +1078,14 @@ namespace Cpu {
+ 				load_avg += fmt::format(" {:.2f}", val);
+ 			}
+ 
++			//? Number of physical cores in use
++			if (show_core_map and not cpu.phys_core_percent.empty()) {
++				const double busy = std::accumulate(cpu.phys_core_percent.begin(), cpu.phys_core_percent.end(), 0.0) / 100;
++				const string cores = fmt::format("Cores: {:.1f}/{}", busy, cpu.phys_core_percent.size());
++				if (cmp_less(cores.size() + load_avg_pre.size() + load_avg.size() + 5, b_width))
++					load_avg_pre = cores + "  " + load_avg_pre;
++			}
++
+ 			int len = load_avg_pre.size() + load_avg.size();
+ 			out += Mv::to(b_y + cy, b_x + 1) + string(max(b_width - len - 2, 0), ' ') + Theme::c("main_fg") + Fx::b + load_avg_pre + Fx::ub + load_avg;
+ 		}
+@@ -2357,6 +2475,23 @@ namespace Draw {
+ 			b_height = min(height - 2, (int)ceil((double)Shared::coreCount / b_columns) + 4);
+ 		#endif
+ 
++			//? Replace the list of cores with the core map
++			const auto& core_view = Config::getS("cpu_core_view");
++			const bool list_fits = b_columns * max(1, b_height - 4) >= Shared::coreCount;
++			show_core_map = core_view == "Map" or (core_view == "Auto" and (Shared::coreCount > 64 or not list_fits));
++			if (show_core_map) {
++			#ifdef GPU_SUPPORT
++				const int extra_height = gpus_extra_height;
++			#else
++				const int extra_height = 0;
++			#endif
++				core_map = fit_core_map(width - width / 3, height - 6 - extra_height, not (Config::getB("tty_mode") or Config::getB("lowcolor")));
++				b_columns = 2;
++				b_column_size = 1;
++				b_width = max(min(50, width - width / 3), core_map.columns * core_map.group_w + 3);
++				b_height = min(height - 2, core_map.rows + 4 + extra_height);
++			}
++
+ 			b_x = x + width - b_width - 1;
+ 			b_y = y + ceil((double)(height - 2) / 2) - ceil((double)b_height / 2) + 1;
+ 
+diff --git a/src/btop_menu.cpp b/src/btop_menu.cpp
+index 0b68d3b..3d403e6 100644
+--- a/src/btop_menu.cpp
++++ b/src/btop_menu.cpp
+@@ -12,6 +12,8 @@
+    See the License for the specific language governing permissions and
+    limitations under the License.
+ 
++   Modified by okajimamas, 2026 (AI generated with Claude): option cpu_core_view, signals are sent without btop_core.
++
+ indent = tab
+ tab-size = 4
+ */
+@@ -19,7 +21,6 @@ tab-size = 4
+ #include "btop_menu.hpp"
+ 
+ #include "btop_config.hpp"
+-#include "btop_core.hpp"
+ #include "btop_draw.hpp"
+ #include "btop_log.hpp"
+ #include "btop_shared.hpp"
+@@ -478,6 +479,17 @@ namespace Menu {
+ 				"Not all stats are supported on all devices."
+ 		#endif
+ 				},
++			{"cpu_core_view",
++					"How to show the cores in the cpu box.",
++					"",
++					"\"List\" = number, graph and percentage for",
++					"every logical cpu.",
++					"",
++					"\"Map\" = one colored cell for every logical",
++					"cpu, grouped by physical core.",
++					"",
++					"\"Auto\" = map with more than 64 logical cpus",
++					"or when the list doesn't fit."},
+ 			{"cpu_invert_lower",
+ 					"Toggles orientation of the lower CPU graph.",
+ 					"",
+@@ -1042,8 +1054,12 @@ namespace Menu {
+ 		else if (is_in(key, "enter", "space") and selected_signal >= 0) {
+ 			ChooseEntering:
+ 			signalKillRet = 0;
+-			if (auto sent = Core::send_signal(s_pid.value(), selected_signal); not sent) {
+-				signalKillRet = sent.error();
++			if (s_pid < 1) {
++				signalKillRet = ESRCH;
++				menuMask.set(SignalReturn);
++			}
++			else if (kill(s_pid.value(), selected_signal) != 0) {
++				signalKillRet = errno;
+ 				menuMask.set(SignalReturn);
+ 			}
+ 			goto MenuClosing;
+@@ -1166,8 +1182,8 @@ namespace Menu {
+ 		auto ret = messageBox.input(key);
+ 		if (ret == msgBox::Ok_Yes) {
+ 			signalKillRet = 0;
+-			if (auto sent = Core::send_signal(s_pid.value(), signalToSend); not sent) {
+-				signalKillRet = sent.error();
++			if (kill(s_pid.value(), signalToSend) != 0) {
++				signalKillRet = errno;
+ 				menuMask.set(SignalReturn);
+ 			}
+ 			messageBox.clear();
+@@ -1323,6 +1339,7 @@ static int optionsMenu(const string& key) {
+ 			{"color_theme", std::cref(Theme::themes)},
+ 			{"log_level", std::cref(Logger::log_levels)},
+ 			{"temp_scale", std::cref(Config::temp_scales)},
++			{"cpu_core_view", std::cref(Config::cpu_core_views)},
+ 		#ifdef __linux__
+ 			{"freq_mode", std::cref(Config::freq_modes)},
+ 		#endif
+@@ -1580,7 +1597,7 @@ static int optionsMenu(const string& key) {
+ 					else if (option == "base_10_bitrate") {
+ 						recollect = true;
+ 					}
+-					else if (is_in(option, "proc_sorting", "cpu_sensor", "show_gpu_info") or option.starts_with("graph_symbol") or option.starts_with("cpu_graph_"))
++					else if (is_in(option, "proc_sorting", "cpu_sensor", "show_gpu_info", "cpu_core_view") or option.starts_with("graph_symbol") or option.starts_with("cpu_graph_"))
+ 						screen_redraw = true;
+ 					else if (option == "disable_presets" and optList.at(i) != "Off") {
+ 						atomic_wait(Runner::active);
+diff --git a/src/btop_shared.cpp b/src/btop_shared.cpp
+index 5549016..1a84029 100644
+--- a/src/btop_shared.cpp
++++ b/src/btop_shared.cpp
+@@ -12,6 +12,8 @@
+    See the License for the specific language governing permissions and
+    limitations under the License.
+ 
++   Modified by okajimamas, 2026 (AI generated with Claude): threadsPerCore.
++
+ indent = tab
+ tab-size = 4
+ */
+@@ -32,6 +34,10 @@ namespace fs = std::filesystem;
+ namespace rng = std::ranges;
+ using namespace Tools;
+ 
++namespace Shared {
++	long threadsPerCore = 0;
++}
++
+ namespace Cpu {
+     std::optional<std::string> container_engine;
+ 
+diff --git a/src/btop_shared.hpp b/src/btop_shared.hpp
+index 1cb0afd..f9abd92 100644
+--- a/src/btop_shared.hpp
++++ b/src/btop_shared.hpp
+@@ -12,6 +12,8 @@
+    See the License for the specific language governing permissions and
+    limitations under the License.
+ 
++   Modified by okajimamas, 2026 (AI generated with Claude): threadsPerCore, phys_core_percent.
++
+ indent = tab
+ tab-size = 4
+ */
+@@ -102,6 +104,9 @@ namespace Shared {
+ 
+ 	extern long coreCount, page_size, clk_tck;
+ 
++	//* Logical cpus per physical core when consecutive logical cpus share a core, 0 if unknown
++	extern long threadsPerCore;
++
+ #if defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+ 	struct KvmDeleter {
+ 		void operator()(kvm_t* handle) {
+@@ -239,6 +244,8 @@ namespace Cpu {
+ 		array<double, 3> load_avg;
+ 		float usage_watts = 0;
+ 		std::optional<std::vector<std::int32_t>> active_cpus;
++		//? Usage of each physical core in percent of its capacity; empty if the platform can't measure it
++		vector<double> phys_core_percent;
+ 	};
+ 
+ 	//* Collect cpu stats and temperatures
