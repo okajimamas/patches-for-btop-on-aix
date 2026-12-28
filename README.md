@@ -6,8 +6,8 @@ IBM AIX. It is not made, endorsed or supported by the btop authors, by Martin Lo
 This is part of a personal project to port modern software to AIX, using AI. The full list is at [porting-to-aix-with-ai](https://github.com/okajimamas/porting-to-aix-with-ai).
 
 It builds on [mawelo/aix-btop](https://github.com/mawelo/aix-btop) by Martin Lonkwitz, who ported btop to AIX. Use that
-project if you want a ready-made package, older AIX levels, or the Lua and MCP features. This repository adds one patch
-for machines with many threads per core.
+project if you want a ready-made package, older AIX levels, or the Lua and MCP features. This repository adds a
+core map for machines with many threads per core, and a fix for a crash when the window is resized.
 
 ## Why this exists
 
@@ -22,13 +22,13 @@ AIX, I hope it saves you some time.
 - **btop** is the work of [Aristocratos](https://github.com/aristocratos) and the btop contributors.
 - **The AIX port** is the work of Martin Lonkwitz ([mawelo](https://github.com/mawelo)): patches 0001 and 0002, unchanged.
 
-Thank you. The credit for the software belongs to them. This repository only adds the core map for AIX in patch 0003.
-Mistakes in it are ours: please report problems with this variant here, not to the original projects.
+Thank you. The credit for the software belongs to them. This repository only adds patches 0003 (core map) and 0004
+(signal handlers). Mistakes in them are ours: please report problems with this variant here, not to the original projects.
 
 ## How this was made
 
 - **Patches 0001 and 0002** are by Martin Lonkwitz, who marks them as AI generated. Claude Code had no part in them here.
-- **Patch 0003**, `build-aix.sh` and this text were written by [Claude Code](https://claude.com/claude-code), the AI
+- **Patches 0003 and 0004**, `build-aix.sh` and this text were written by [Claude Code](https://claude.com/claude-code), the AI
   coding tool of Anthropic. okajimamas directed the work.
 
 Only source is published here: patches and build recipes. There are no built packages. There is no warranty of any kind.
@@ -44,15 +44,21 @@ Only source is published here: patches and build recipes. There are no built pac
 
 It also removes what patches 0001 and 0002 need from the Lua/MCP patch of that series, and builds as C++23.
 
+## What patch 0004 fixes
+
+Without it, btop ended when the window was resized, and sometimes right after the start. On AIX, `signal()` resets a
+handler after its first call, and btop sends itself `SIGUSR1` more than once. The patch uses `sigaction()` on AIX. It was
+added on 2026-12-28; if you built btop from this repository before, apply it and build again.
+
 ## Contents
 
 | File | Origin |
 |---|---|
 | `patches/0001-*.patch`, `patches/0002-*.patch` | unchanged from [mawelo/aix-btop](https://github.com/mawelo/aix-btop), Copyright 2026 Martin Lonkwitz |
-| `patches/0003-*.patch` | this project |
+| `patches/0003-*.patch`, `patches/0004-*.patch` | this project |
 | `build-aix.sh` | this project |
 
-Patches 0003 to 0005 of mawelo/aix-btop (older AIX levels, RPM, Lua/MCP) are not used; 0003 here is a different patch.
+Patches 0003 to 0005 of mawelo/aix-btop (older AIX levels, RPM, Lua/MCP) are not used; 0003 and 0004 here are different patches.
 
 ## Get the source
 
@@ -84,7 +90,7 @@ LLVM=/path/to/llvm-22 LIBCXX=/path/to/libcxx-22 PREFIX=/opt/btop-coremap JOBS=2 
 ```
 
 The script copies the three libraries into `PREFIX/lib`. IBM Open XL C/C++ should work with the presets of patch 0002,
-but was not tried with patch 0003.
+but was not tried with patches 0003 and 0004.
 
 The terminal must use UTF-8. The start script passes `--force-utf`, because many AIX machines have no UTF-8 locale.
 
@@ -93,6 +99,10 @@ The terminal must use UTF-8. The start script passes `--force-utf`, because many
 These patches were built with `build-aix.sh` on AIX 7.3 TL4 on POWER11 with SMT8. Checked there: start without a
 configuration file, exit, the map that `Auto` shows with 80 logical CPUs, and that only the core under load goes up.
 A POWER11 build of the same code, without the notices of changes, was also started on POWER10.
+
+These checks were made before patch 0004. With it, built the same way on the same POWER11 machine, btop kept running through
+five resizes in a row and `q` ended it normally; the build without it ended at the first resize. The same fix was also tried
+on POWER10.
 
 There are no temperature, battery or GPU values.
 
@@ -105,8 +115,8 @@ are welcome: please open an issue.
 |---|---|---|---|
 | btop (not included, see above) | [aristocratos/btop](https://github.com/aristocratos/btop) | Copyright 2021 Aristocratos | Apache-2.0 |
 | `patches/0001-*`, `patches/0002-*` | [mawelo/aix-btop](https://github.com/mawelo/aix-btop), unchanged | Copyright 2026 Martin Lonkwitz | Apache-2.0 |
-| `patches/0003-*` | this project | Copyright 2026 okajimamas, written with Claude Code | Apache-2.0 |
+| `patches/0003-*`, `patches/0004-*` | this project | Copyright 2026 okajimamas, written with Claude Code | Apache-2.0 |
 | `build-aix.sh` | this project | Copyright 2026 okajimamas, written with Claude Code | Apache-2.0 |
 
-The files that patch 0003 changes carry a notice of the change. The license text is in `LICENSE`. There is no warranty of
+The files that patches 0003 and 0004 change carry a notice of the change. The license text is in `LICENSE`. There is no warranty of
 any kind.

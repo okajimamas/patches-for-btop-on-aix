@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: okajimamas <okajimamas@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 00:00:00 +0000
+Subject: [PATCH] [AI generated] AIX: keep signal handlers after the first signal
+
+Applies on top of patch 3.
+
+signal() on AIX resets a handler to the default after its first call (System V
+behaviour). btop sends SIGUSR1 to itself, for example when the window is resized.
+The second one ended btop: when the window was resized, or sometimes right after
+the start. sigaction() keeps the handlers. Other systems still use signal().
+
+Written by Claude Code (AI), directed by okajimamas.
+---
+ src/btop.cpp | 28 +++++++++++++++++++++-------
+ 1 file changed, 21 insertions(+), 7 deletions(-)
+
+diff --git a/src/btop.cpp b/src/btop.cpp
+index 17366ad..ecfb101 100644
+--- a/src/btop.cpp
++++ b/src/btop.cpp
+@@ -12,7 +12,7 @@
+    See the License for the specific language governing permissions and
+    limitations under the License.
+ 
+-   Modified by okajimamas, 2026 (AI generated with Claude): removed the start of the MCP server.
++   Modified by okajimamas, 2026 (AI generated with Claude): removed the start of the MCP server, signal handlers stay set on AIX.
+ 
+ indent = tab
+ tab-size = 4
+@@ -333,6 +333,20 @@ static void _signal_handler(const int sig) {
+ 	}
+ }
+ 
++#if defined(_AIX)
++//* AIX signal() resets a handler to the default after its first call (System V behaviour),
++//* so the second SIGUSR1 or SIGWINCH would end btop or be lost. sigaction() keeps the handler.
++static void _set_handler(const int sig, void (*handler)(int)) {
++	struct sigaction sa {};
++	sa.sa_handler = handler;
++	sigemptyset(&sa.sa_mask);
++	sa.sa_flags = 0;
++	sigaction(sig, &sa, nullptr);
++}
++#else
++static void _set_handler(const int sig, void (*handler)(int)) { std::signal(sig, handler); }
++#endif
++
+ //* Config init
+ void init_config(bool low_color, std::optional<std::string>& filter) {
+ 	atomic_lock lck(Global::init_conf);
+@@ -1067,12 +1081,12 @@ static auto configure_tty_mode(std::optional<bool> force_tty) {
+ 
+ 	//? Setup signal handlers for CTRL-C, CTRL-Z, resume and terminal resize
+ 	std::atexit(_exit_handler);
+-	std::signal(SIGINT, _signal_handler);
+-	std::signal(SIGTSTP, _signal_handler);
+-	std::signal(SIGCONT, _signal_handler);
+-	std::signal(SIGWINCH, _signal_handler);
+-	std::signal(SIGUSR1, _signal_handler);
+-	std::signal(SIGUSR2, _signal_handler);
++	_set_handler(SIGINT, _signal_handler);
++	_set_handler(SIGTSTP, _signal_handler);
++	_set_handler(SIGCONT, _signal_handler);
++	_set_handler(SIGWINCH, _signal_handler);
++	_set_handler(SIGUSR1, _signal_handler);
++	_set_handler(SIGUSR2, _signal_handler);
+ 	// Add crash handlers to restore terminal on crash
+ 	std::signal(SIGSEGV, _crash_handler);
+ 	std::signal(SIGABRT, _crash_handler);
